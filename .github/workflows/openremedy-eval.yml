@@ -1,0 +1,137 @@
+name: OpenRemedy Real-World E2E Evaluation (NodeGoat)
+
+on:
+  workflow_dispatch:
+    inputs:
+      open-pr:
+        description: "Open real GitHub PRs on this evaluation mirror"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  evaluate-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Evaluation Mirror (OWASP/NodeGoat)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12 & Node.js 20
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install OpenRemedy v1.5.0, Checkov & Semgrep
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/qlucent/openremedy.git@v1.5.0" checkov semgrep
+
+      - name: Install Trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Run Real Pre-Remediation Scans (Trivy FS + Config, Checkov, Semgrep)
+        run: |
+          mkdir -p /tmp/openremedy-eval
+          trivy fs --format json --output /tmp/openremedy-eval/trivy-fs.json . || true
+          trivy config --format json --output /tmp/openremedy-eval/trivy-cfg.json . || true
+          checkov -d . --framework dockerfile --output json > /tmp/openremedy-eval/checkov.json || true
+          semgrep scan --config auto --json --output /tmp/openremedy-eval/semgrep.json . || true
+
+      - name: Configure Git Identity
+        run: |
+          git config user.name "qlucent"
+          git config user.email "228989554+qlucent@users.noreply.github.com"
+
+      - name: Run OpenRemedy v1.5.0 Live Remediation (Native Lockfile Sync + Blast Radius + Auto-Draft PRs)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_FLAG="--dry-run"
+          if [ "${{ inputs.open-pr }}" = "true" ]; then
+            PR_FLAG="--open-pr"
+          fi
+          openremedy remediate \
+            --repo . \
+            --trivy /tmp/openremedy-eval/trivy-fs.json \
+            --trivy /tmp/openremedy-eval/trivy-cfg.json \
+            --checkov /tmp/openremedy-eval/checkov.json \
+            --semgrep /tmp/openremedy-eval/semgrep.json \
+            --github-repo "${{ github.repository }}" \
+            --sync-lockfiles \
+            --sandbox local \
+            ${PR_FLAG} \
+            --trajectory-file /tmp/openremedy-eval/trajectories.jsonl \
+            --summary-out /tmp/openremedy-eval/summary.md \
+            --json-out /tmp/openremedy-eval/outcomes.json
+
+      - name: Verify Real npm ci & Post-Scan Delta on Every Opened PR Branch
+        run: |
+          python - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          outcomes = json.loads(Path("/tmp/openremedy-eval/outcomes.json").read_text(encoding="utf-8"))
+          lines = [
+              "## Real-World Branch Verification (`npm ci` + Post-Scan)",
+              "",
+              "| FixUnit | Domain | Blast Risk | Draft | PR | `npm ci` Lockfile Check | `node -c server.js` |",
+              "| :--- | :--- | :--- | :---: | :--- | :---: | :---: |",
+          ]
+          for o in outcomes:
+              if o.get("status") != "pr_opened":
+                  continue
+              fu = o["fix_unit"]
+              branch = f"openremedy/{fu['id'].lower()}"
+              subprocess.run(["git", "checkout", branch], check=True)
+              syn = subprocess.run(["node", "-c", "server.js"], capture_output=True, text=True)
+              syn_ok = "PASS" if syn.returncode == 0 else "FAIL"
+              npm_ok = "N/A"
+              if fu["domain"] == "package":
+                  p = subprocess.run(
+                      ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+                      capture_output=True, text=True,
+                  )
+                  if p.returncode != 0:
+                      p = subprocess.run(
+                          ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps"],
+                          capture_output=True, text=True,
+                      )
+                  npm_ok = "PASS" if p.returncode == 0 else f"FAIL ({p.stderr.splitlines()[-1][:50] if p.stderr else 'err'})"
+                  subprocess.run(["rm", "-rf", "node_modules"], check=False)
+              imp = o.get("impact") or {}
+              lines.append(
+                  f"| `{fu['id']}` | `{fu['domain']}` | `{str(imp.get('risk_level', 'low')).upper()}` | "
+                  f"{'Yes' if o.get('draft') else 'No'} | {o.get('pr_url') or '-'} | **{npm_ok}** | **{syn_ok}** |"
+              )
+          subprocess.run(["git", "checkout", "main"], check=False)
+          md = "\n".join(lines) + "\n"
+          Path("/tmp/openremedy-eval/verification.md").write_text(md, encoding="utf-8")
+          print(md)
+          PY
+
+      - name: Publish Summary
+        if: always()
+        run: |
+          cat /tmp/openremedy-eval/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/openremedy-eval/verification.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload Real-World E2E Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodegoat-e2e-results
+          path: |
+            /tmp/openremedy-eval/summary.md
+            /tmp/openremedy-eval/verification.md
+            /tmp/openremedy-eval/outcomes.json
+            /tmp/openremedy-eval/trajectories.jsonl

@@ -1,0 +1,2 @@
+build_command: "node -c server.js"
+test_command: "node -c server.js"
